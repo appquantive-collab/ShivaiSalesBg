@@ -49,6 +49,16 @@ def test_frontend_proxy_accepts_only_explicitly_trusted_origin(client,monkeypatc
     assert client.post('/api/auth/login',headers={'Origin':'https://untrusted.example'},json=payload).status_code==403
     assert client.post('/api/auth/login',headers={'Origin':'https://shivai-sales.vercel.app'},json=payload).status_code==200
 
+
+def test_deployed_demo_origin_default_can_be_replaced(client,monkeypatch):
+    payload={'email':'admin@shivai.local','password':'ShivAi@2026!'}
+    monkeypatch.delenv('SHIVAI_ALLOWED_ORIGINS',raising=False)
+    assert client.post('/api/auth/login',headers={'Origin':'https://shivai-sales.vercel.app'},json=payload).status_code==200
+    assert client.post('/api/auth/login',headers={'Origin':'https://untrusted.example'},json=payload).status_code==403
+    monkeypatch.setenv('SHIVAI_ALLOWED_ORIGINS','https://another-frontend.example')
+    assert client.post('/api/auth/login',headers={'Origin':'https://shivai-sales.vercel.app'},json=payload).status_code==403
+    assert client.post('/api/auth/login',headers={'Origin':'https://another-frontend.example'},json=payload).status_code==200
+
 def test_demo_has_four_mailboxes_and_digital_voice_employees(client):
     login(client)
     data=client.get('/api/bootstrap').json()

@@ -54,7 +54,10 @@ async def browser_security(request, call_next):
     if request.method in ('POST','PUT','PATCH','DELETE'):
         origin = request.headers.get('origin')
         allowed = {f'http://{request.headers.get("host")}',f'https://{request.headers.get("host")}','http://127.0.0.1:5178','http://localhost:5178'}
-        allowed.update(value.strip().rstrip('/') for value in os.getenv('SHIVAI_ALLOWED_ORIGINS','').split(',') if value.strip())
+        # The deployed demo frontend is trusted by default. An explicitly set
+        # environment variable replaces this default, including an empty value.
+        configured_origins=os.getenv('SHIVAI_ALLOWED_ORIGINS','https://shivai-sales.vercel.app')
+        allowed.update(value.strip().rstrip('/') for value in configured_origins.split(',') if value.strip())
         if origin and origin not in allowed:
             return Response('Origin is not allowed',status_code=403)
     response = await call_next(request)

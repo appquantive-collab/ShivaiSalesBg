@@ -41,7 +41,7 @@ Ordinary serverless deployments with temporary local files do not preserve this 
 
 After deploying this service to an HTTPS backend URL, configure the **frontend project's** `/api/:path*` rewrite to proxy to `https://YOUR-BACKEND-HOST/api/:path*`. Keep the frontend API requests relative to `/api`, so session cookies remain on the frontend origin.
 
-Set `SHIVAI_ALLOWED_ORIGINS=https://shivai-sales.vercel.app` in this backend's environment to accept the frontend Origin on proxied writes. Multiple explicitly trusted origins may be comma-separated. This setting validates request origins; it does not enable cross-origin browser access. Local Vite development can proxy `/api` to `http://127.0.0.1:8000`.
+The deployed demo frontend `https://shivai-sales.vercel.app` is trusted by default when `SHIVAI_ALLOWED_ORIGINS` is unset. Set this variable explicitly to replace that default, for example `SHIVAI_ALLOWED_ORIGINS=https://shivai-sales.vercel.app`, when configuring proxied writes. Multiple explicitly trusted origins may be comma-separated. This setting validates request origins; it does not enable cross-origin browser access. Local Vite development can proxy `/api` to `http://127.0.0.1:8000`.
 
 This repository supplies the backend service. Creating it does not automatically connect an existing frontend deployment.
 
