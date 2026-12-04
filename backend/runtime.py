@@ -5,6 +5,7 @@ from .db import rows, transaction
 from .followups import prepare_replies, deliver_due_replies
 from .operations import snapshot
 from .automation import process_job
+from .line_discussions import process_pending
 
 def tick():
     jobs=[]
@@ -12,6 +13,7 @@ def tick():
         for tenant in rows(db,'SELECT * FROM tenants WHERE sample=1'):
             prepare_replies(db,tenant)
             deliver_due_replies(db,tenant)
+            process_pending(db,tenant)
             admin=next(iter(rows(db,"SELECT id,tenant_id,name,email,role FROM users WHERE tenant_id=? AND role='administrator' AND active=1 LIMIT 1",(tenant['id'],))),None)
             if admin:
                 _,queued=snapshot(db,admin);jobs.extend(queued)

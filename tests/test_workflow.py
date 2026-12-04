@@ -316,3 +316,101 @@ def test_scheduled_delivery_defers_while_paused_and_runs_once(client):
         deliver_due_replies(db,tenant,due+timedelta(seconds=1));deliver_due_replies(db,tenant,due+timedelta(seconds=2))
         assert db.execute('SELECT status FROM demo_emails WHERE id=?',(email['id'],)).fetchone()[0]=='sent'
         assert db.execute("SELECT COUNT(*) FROM audit WHERE action='email.scheduled_reply_simulated' AND entity=?",(email['rfq_id'],)).fetchone()[0]==1
+
+
+def test_item_question_is_saved_only_on_its_item_and_uses_stock_data(client):
+    login(client)
+    rid,quote=make_quote(client,qty=2)
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    result=client.post(f"/api/rfqs/{rid}/lines/{line['id']}/discussion",json={'body':'How many are available in stock?','request_id':'stock-question'})
+    assert result.status_code==200 and result.json()['status']=='answered'
+    detail=client.get(f'/api/rfqs/{rid}').json()
+    note=detail['lines'][0]['discussion'][0]
+    assert note['employee_name']=='Ishaan' and note['result']['availability']['atp']>=0
+    assert note['body']=='How many are available in stock?' and note['response']
+    assert detail['lines'][0]['quantity']==2 and detail['quote']['status']=='approved'
+    other=client.get('/api/rfqs/rfq-1').json()
+    assert all(not item['discussion'] for item in other['lines'])
+
+
+def test_item_instruction_updates_quantity_once_and_invalidates_approval(client):
+    login(client)
+    rid,quote=make_quote(client,qty=2)
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    url=f"/api/rfqs/{rid}/lines/{line['id']}/discussion"
+    payload={'body':'Please set quantity to 24','request_id':'quantity-24'}
+    first=client.post(url,json=payload);assert first.status_code==200 and first.json()['status']=='applied'
+    second=client.post(url,json=payload);assert second.json()['id']==first.json()['id'] and second.json()['existing']
+    assert client.post(url,json={**payload,'body':'Set quantity to 48'}).status_code==409
+    detail=client.get(f'/api/rfqs/{rid}').json()
+    assert detail['lines'][0]['quantity']==24 and detail['lines'][0]['review']=='pending'
+    assert detail['quote']['status']=='outdated' and len(detail['lines'][0]['discussion'])==1
+    assert client.post(f'/api/rfqs/{rid}/send',json={'quote_id':quote['id']}).status_code==409
+
+
+def test_specification_instruction_clears_a_conflicting_product_match(client):
+    login(client)
+    rid,_=make_quote(client)
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    response=client.post(f"/api/rfqs/{rid}/lines/{line['id']}/discussion",json={'body':'Change colour to White','kind':'instruction'})
+    assert response.status_code==200 and response.json()['status']=='applied'
+    updated=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    assert updated['specs']['color']=='White' and updated['product_id'] is None
+    assert 'Cleared' in updated['discussion'][0]['response'] and updated['review']=='pending'
+
+
+def test_item_concern_is_flagged_even_while_automation_is_paused(client):
+    login(client)
+    rid,_=make_quote(client)
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    client.post('/api/settings',json={'automation':False})
+    url=f"/api/rfqs/{rid}/lines/{line['id']}/discussion"
+    response=client.post(url,json={'kind':'concern','body':'The finish seems wrong for this room.'})
+    assert response.json()['status']=='queued'
+    detail=client.get(f'/api/rfqs/{rid}').json()
+    assert detail['lines'][0]['review']=='pending' and detail['quote']['status']=='outdated'
+    client.post('/api/settings',json={'automation':True})
+    from backend.line_discussions import process_pending
+    with store.transaction() as db:
+        tenant=dict(db.execute('SELECT * FROM tenants WHERE id=?',(detail['tenant_id'],)).fetchone())
+        process_pending(db,tenant);process_pending(db,tenant)
+    note=client.get(f'/api/rfqs/{rid}').json()['lines'][0]['discussion'][0]
+    assert note['status']=='needs_review' and note['response']
+    assert client.post(url+'/'+note['id']+'/resolve',json={}).status_code==200
+    assert client.get(f'/api/rfqs/{rid}').json()['lines'][0]['discussion'][0]['status']=='resolved'
+
+
+def test_item_messages_reject_wrong_item_and_non_owner_or_readonly_user(client):
+    login(client)
+    rid,_=make_quote(client)
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    assert client.post(f"/api/rfqs/rfq-1/lines/{line['id']}/discussion",json={'body':'Check this item'}).status_code==404
+    login(client,'sales')
+    assert client.post(f"/api/rfqs/{rid}/lines/{line['id']}/discussion",json={'body':'Check this item'}).status_code==403
+    login(client,'management')
+    assert client.post(f"/api/rfqs/{rid}/lines/{line['id']}/discussion",json={'body':'Set quantity to 99'}).status_code==403
+
+
+def test_unsupported_or_negated_item_instructions_do_not_change_the_quote(client):
+    login(client)
+    rid,_=make_quote(client,qty=2)
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    url=f"/api/rfqs/{rid}/lines/{line['id']}/discussion"
+    for body in ['Set quantity to -5','Do not change quantity to 99','Set price to 1']:
+        response=client.post(url,json={'body':body,'kind':'instruction'})
+        assert response.status_code==200 and response.json()['status']=='needs_input'
+    detail=client.get(f'/api/rfqs/{rid}').json()
+    assert detail['lines'][0]['quantity']==2 and detail['quote']['status']=='approved'
+    assert detail['lines'][0]['price_override'] is None
+
+
+def test_employee_can_match_an_unmatched_item_from_its_context(client):
+    login(client)
+    rid=client.post('/api/rfqs',json={'customer_id':'dubai-design','subject':'Item discussion example','automate':False}).json()['id']
+    client.post(f'/api/rfqs/{rid}/lines',json={'description':'Forma Executive Desk','quantity':2})
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    url=f"/api/rfqs/{rid}/lines/{line['id']}/discussion"
+    assert client.post(url,json={'body':'What product matches this item?','kind':'question'}).json()['status']=='needs_input'
+    assert client.post(url,json={'body':'Please match this item'}).json()['status']=='applied'
+    line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
+    assert line['product_id']=='desk-oak' and line['review']=='pending' and len(line['discussion'])==2

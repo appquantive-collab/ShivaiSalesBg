@@ -27,6 +27,7 @@ from .demo import ensure_demo, demo_state, refresh_mock_feed, router as demo_rou
 from .operations import ensure_operations, snapshot as operation_snapshot, router as operations_router
 from .followups import router as followups_router
 from .runtime import heartbeat
+from .line_discussions import discussion_rows, router as discussion_router
 
 @asynccontextmanager
 async def lifespan(app):
@@ -48,6 +49,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
 app.include_router(demo_router)
 app.include_router(operations_router)
 app.include_router(followups_router)
+app.include_router(discussion_router)
 
 @app.middleware('http')
 async def browser_security(request, call_next):
@@ -210,7 +212,9 @@ def rfq_detail(rfq_id: str,user=Depends(current_user)):
         expire_holds(db,user['tenant_id'])
         rfq = get_rfq(db,user,rfq_id)
         rfq['lines'] = rfq_lines(db,rfq_id)
+        discussion=discussion_rows(db,user['tenant_id'],rfq_id)
         for line in rfq['lines']:
+            line['discussion']=[message for message in discussion if message['line_id']==line['id']]
             if line['product_id']:
                 p = row(db,'SELECT * FROM products WHERE id=?',(line['product_id'],))
                 line['availability'] = hidden_holders(available(db,p,rfq_id),user)
