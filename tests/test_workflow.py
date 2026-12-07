@@ -414,3 +414,43 @@ def test_employee_can_match_an_unmatched_item_from_its_context(client):
     assert client.post(url,json={'body':'Please match this item'}).json()['status']=='applied'
     line=client.get(f'/api/rfqs/{rid}').json()['lines'][0]
     assert line['product_id']=='desk-oak' and line['review']=='pending' and len(line['discussion'])==2
+
+def test_managers_can_add_edit_and_remove_custom_employees(client):
+    login(client)
+    payload={'name':'Leila','title':'Tender Briefing Specialist','description':'Prepares read-only RFQ briefings for the sales owner.','kind':'digital','stage':'general','color':'green','tools':['rfq.read',' briefing.write ','rfq.read','']}
+    created=client.post('/api/demo/employees',json=payload)
+    assert created.status_code==200,created.text
+    eid=created.json()['id']
+    leila=next(e for e in client.get('/api/bootstrap').json()['employees'] if e['id']==eid)
+    assert leila['custom']==1 and leila['tools']==['rfq.read','briefing.write']
+    assert client.post('/api/demo/employees',json={**payload,'name':'leila'}).status_code==409
+    run=client.post(f'/api/demo/employees/{eid}/run',json={'rfq_id':'rfq-1'})
+    assert run.status_code==200,run.text
+    assert 'briefing' in run.json()['result']
+    assert client.put(f'/api/demo/employees/{eid}',json={**payload,'name':'Leila Haddad','stage':'stock'}).status_code==200
+    report=client.get(f'/api/demo/employees/{eid}/report').json()
+    assert report['employee']['name']=='Leila Haddad' and report['employee']['stage']=='stock'
+    assert report['totals']['tasks']==1 and report['totals']['rfqs']==1 and len(report['daily'])==14
+    assert client.delete(f'/api/demo/employees/{eid}').status_code==200
+    assert client.get(f'/api/demo/employees/{eid}/report').status_code==404
+
+def test_builtin_employees_keep_identity_and_cannot_be_removed(client):
+    login(client)
+    maya=next(e for e in client.get('/api/bootstrap').json()['employees'] if e['name']=='Maya')
+    base={k:maya[k] for k in ('name','title','description','kind','stage','color','tools')}
+    assert client.put(f"/api/demo/employees/{maya['id']}",json={**base,'title':'Senior RFQ Intake Specialist'}).status_code==200
+    assert client.put(f"/api/demo/employees/{maya['id']}",json={**base,'name':'Mia'}).status_code==409
+    assert client.put(f"/api/demo/employees/{maya['id']}",json={**base,'stage':'stock'}).status_code==409
+    assert client.delete(f"/api/demo/employees/{maya['id']}").status_code==409
+    report=client.get(f"/api/demo/employees/{maya['id']}/report?days=30").json()
+    assert report['employee']['title']=='Senior RFQ Intake Specialist' and len(report['daily'])==30 and report['totals']['actions']>0
+
+def test_only_managers_change_employees_and_executives_see_own_report_data(client):
+    login(client,'sales')
+    payload={'name':'Omar AI','title':'Helper','description':'A helper that should not be created.','tools':[]}
+    assert client.post('/api/demo/employees',json=payload).status_code==403
+    maya=next(e for e in client.get('/api/bootstrap').json()['employees'] if e['name']=='Maya')
+    report=client.get(f"/api/demo/employees/{maya['id']}/report")
+    assert report.status_code==200
+    own={r['id'] for r in client.get('/api/bootstrap').json()['rfqs']}
+    assert all(r['rfq_id'] in own for r in report.json()['rfqs'])

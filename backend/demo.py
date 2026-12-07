@@ -1,6 +1,7 @@
 """Explicitly simulated integrations and employees for the Libero presentation."""
 import hashlib
 from datetime import datetime, timedelta, timezone
+from typing import List, Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -205,6 +206,123 @@ def toggle_employee(employee_id:str,user=Depends(current_user)):
         audit(db,user['tenant_id'],user['name'],'employee.availability_changed',employee_id,{'active':not employee['active']})
     return {'ok':True}
 
+STAGE_LABELS={'intake':'RFQ intake','matching':'Product matching','quotation':'Quotation preparation','stock':'Stock & BOM checks','followup':'Customer follow-up','clarification':'Voice clarification','general':'General assistant'}
+
+class EmployeeInput(BaseModel):
+    name:str=Field(min_length=2,max_length=40)
+    title:str=Field(min_length=2,max_length=80)
+    description:str=Field(min_length=10,max_length=400)
+    kind:Literal['digital','voice']='digital'
+    stage:Literal['intake','matching','quotation','stock','followup','clarification','general']='general'
+    color:Literal['blue','violet','green','amber']='blue'
+    tools:List[str]=Field(default_factory=list,max_length=12)
+
+def clean_employee(db,user,data,employee_id=None):
+    name=' '.join(data.name.split())
+    if '·' in name:raise HTTPException(422,'Employee names cannot contain “·”.')
+    clash=row(db,'SELECT id FROM demo_employees WHERE tenant_id=? AND lower(name)=lower(?) AND id<>?',(user['tenant_id'],name,employee_id or ''))
+    if clash:raise HTTPException(409,'Another employee already uses this name. Choose a different name.')
+    tools=[]
+    for tool in data.tools:
+        tool=tool.strip()
+        if not tool:continue
+        if len(tool)>40:raise HTTPException(422,'Each tool name must be 40 characters or fewer.')
+        if tool not in tools:tools.append(tool)
+    stage='clarification' if data.kind=='voice' else data.stage
+    if data.kind=='digital' and stage=='clarification':raise HTTPException(422,'Voice clarification needs a voice employee.')
+    return {'name':name,'title':' '.join(data.title.split()),'description':data.description.strip(),'kind':data.kind,'stage':stage,'color':data.color,'tools':tools}
+
+@router.post('/employees')
+def create_employee(data:EmployeeInput,user=Depends(current_user)):
+    require(user,MANAGERS)
+    with transaction() as db:
+        require_demo(db,user)
+        values=clean_employee(db,user,data)
+        eid=user['tenant_id']+'-custom-'+uid()[:10]
+        insert(db,'demo_employees',{'id':eid,'tenant_id':user['tenant_id'],**values,'tools':dump(values['tools']),'custom':1,'created_at':now()})
+        audit(db,user['tenant_id'],user['name'],'employee.created',eid,{'name':values['name'],'kind':values['kind'],'stage':values['stage']})
+    return {'id':eid}
+
+@router.put('/employees/{employee_id}')
+def update_employee(employee_id:str,data:EmployeeInput,user=Depends(current_user)):
+    require(user,MANAGERS)
+    with transaction() as db:
+        require_demo(db,user)
+        employee=row(db,'SELECT * FROM demo_employees WHERE id=? AND tenant_id=?',(employee_id,user['tenant_id']))
+        if not employee:raise HTTPException(404,'Employee not found.')
+        values=clean_employee(db,user,data,employee_id)
+        if not employee['custom']:
+            # Built-in employees are wired into the preparation pipeline, item discussions
+            # and audit history by name and responsibility, so those stay fixed.
+            if values['name']!=employee['name']:raise HTTPException(409,'Built-in employees keep their name so their history stays connected.')
+            if values['kind']!=employee['kind'] or values['stage']!=employee['stage']:raise HTTPException(409,'Built-in employees keep their type and responsibility.')
+        changed={k:v for k,v in values.items() if (decode(employee['tools'],[]) if k=='tools' else employee[k])!=v}
+        if changed:
+            db.execute('UPDATE demo_employees SET name=?,title=?,description=?,kind=?,stage=?,color=?,tools=? WHERE id=?',(values['name'],values['title'],values['description'],values['kind'],values['stage'],values['color'],dump(values['tools']),employee_id))
+            audit(db,user['tenant_id'],user['name'],'employee.updated',employee_id,{'fields':sorted(changed)})
+    return {'ok':True}
+
+@router.delete('/employees/{employee_id}')
+def delete_employee(employee_id:str,user=Depends(current_user)):
+    require(user,MANAGERS)
+    with transaction() as db:
+        require_demo(db,user)
+        employee=row(db,'SELECT * FROM demo_employees WHERE id=? AND tenant_id=?',(employee_id,user['tenant_id']))
+        if not employee:raise HTTPException(404,'Employee not found.')
+        if not employee['custom']:raise HTTPException(409,'Built-in employees can be paused but not removed.')
+        db.execute('DELETE FROM demo_employee_runs WHERE employee_id=? AND tenant_id=?',(employee_id,user['tenant_id']))
+        db.execute('DELETE FROM demo_employees WHERE id=?',(employee_id,))
+        audit(db,user['tenant_id'],user['name'],'employee.removed',employee_id,{'name':employee['name']})
+    return {'ok':True}
+
+@router.get('/employees/{employee_id}/report')
+def employee_report(employee_id:str,days:int=14,user=Depends(current_user)):
+    days=max(7,min(days,90))
+    with transaction() as db:
+        require_demo(db,user)
+        employee=row(db,'SELECT e.*,(SELECT COUNT(*) FROM demo_employee_runs r WHERE r.employee_id=e.id) run_count FROM demo_employees e WHERE e.id=? AND e.tenant_id=?',(employee_id,user['tenant_id']))
+        if not employee:raise HTTPException(404,'Employee not found.')
+        employee['tools']=decode(employee['tools'],[])
+        employee['stage_label']=STAGE_LABELS.get(employee['stage'],employee['stage'])
+        runs=rows(db,'SELECT r.id,r.rfq_id,r.status,r.task,r.created_at,q.number rfq_number,c.name customer FROM demo_employee_runs r LEFT JOIN rfqs q ON q.id=r.rfq_id LEFT JOIN customers c ON c.id=q.customer_id WHERE r.employee_id=? AND r.tenant_id=? ORDER BY r.created_at DESC',(employee_id,user['tenant_id']))
+        # Automated work is recorded in the append-only audit log under "<name> · <kind> Employee".
+        actions=rows(db,"SELECT a.action,a.entity,a.at,a.detail,q.number rfq_number FROM audit a LEFT JOIN rfqs q ON q.id=a.entity WHERE a.tenant_id=? AND a.actor LIKE ? ORDER BY a.seq DESC",(user['tenant_id'],employee['name']+' · %'))
+        replies=rows(db,'SELECT d.rfq_id,d.kind,d.status,d.created_at,d.updated_at,q.number rfq_number FROM line_discussions d LEFT JOIN rfqs q ON q.id=d.rfq_id WHERE d.tenant_id=? AND d.employee_name=? ORDER BY d.created_at DESC',(user['tenant_id'],employee['name']))
+        if user['role']=='sales_executive':
+            own={r['id'] for r in rows(db,'SELECT id FROM rfqs WHERE tenant_id=? AND owner_id=?',(user['tenant_id'],user['id']))}
+            runs=[r for r in runs if r['rfq_id'] in own]
+            actions=[a for a in actions if a['entity'] in own]
+            replies=[d for d in replies if d['rfq_id'] in own]
+    today=datetime.now(timezone.utc).date()
+    window=[(today-timedelta(days=days-1-i)).isoformat() for i in range(days)]
+    daily={d:{'date':d,'tasks':0,'actions':0} for d in window}
+    for r in runs:
+        if r['created_at'][:10] in daily:daily[r['created_at'][:10]]['tasks']+=1
+    for a in actions:
+        if a['at'][:10] in daily:daily[a['at'][:10]]['actions']+=1
+    def grouped(items,key):
+        counts={}
+        for item in items:counts[item[key]]=counts.get(item[key],0)+1
+        return [{'name':k,'count':v} for k,v in sorted(counts.items(),key=lambda kv:-kv[1])]
+    rfqs={}
+    for kind,items,stamp in (('tasks',runs,'created_at'),('actions',actions,'at'),('replies',replies,'created_at')):
+        for item in items:
+            rid=item.get('rfq_id') or item.get('entity')
+            if not rid or not item.get('rfq_number'):continue
+            entry=rfqs.setdefault(rid,{'rfq_id':rid,'number':item['rfq_number'],'tasks':0,'actions':0,'replies':0,'last_at':item[stamp]})
+            entry[kind]+=1;entry['last_at']=max(entry['last_at'],item[stamp])
+    timeline=[{'type':'task','at':r['created_at'],'label':r['task'],'status':r['status'],'rfq_id':r['rfq_id'],'rfq_number':r['rfq_number']} for r in runs]
+    timeline+=[{'type':'action','at':a['at'],'label':a['action'],'status':'completed','rfq_id':a['entity'] if a['rfq_number'] else None,'rfq_number':a['rfq_number']} for a in actions]
+    timeline.sort(key=lambda t:t['at'],reverse=True)
+    stamps=[r['created_at'] for r in runs]+[a['at'] for a in actions]+[d['created_at'] for d in replies]
+    completed=sum(1 for r in runs if r['status']=='completed')
+    answered=sum(1 for d in replies if d['status'] not in ('queued',))
+    return {'employee':employee,'days':days,'totals':{'tasks':len(runs),'completed':completed,'in_progress':sum(1 for r in runs if r['status'] in ('queued','running')),'failed':sum(1 for r in runs if r['status']=='failed'),'actions':len(actions),'replies':len(replies),'replies_answered':answered,'rfqs':len(rfqs),'tasks_in_window':sum(d['tasks'] for d in daily.values()),'actions_in_window':sum(d['actions'] for d in daily.values())},
+        'completion_rate':round(completed/len(runs)*100) if runs else None,
+        'first_active':min(stamps) if stamps else None,'last_active':max(stamps) if stamps else None,
+        'daily':list(daily.values()),'tasks_by_type':grouped(runs,'task')[:8],'actions_by_type':grouped(actions,'action')[:8],
+        'replies_by_kind':grouped(replies,'kind'),'rfqs':sorted(rfqs.values(),key=lambda r:r['last_at'],reverse=True)[:12],'timeline':timeline[:60]}
+
 @router.post('/employees/{employee_id}/run')
 def run_employee(employee_id:str,data:RunInput,tasks:BackgroundTasks,user=Depends(current_user)):
     require(user,EDITORS)
@@ -233,6 +351,12 @@ def run_employee(employee_id:str,data:RunInput,tasks:BackgroundTasks,user=Depend
                 stock=available(db,product,rfq['id'])
                 details.append({'product':product['name'],'sku':product['sku'],'requested':line['quantity'],'available':stock['available'],'buildable':stock['buildable'],'atp':stock['atp'],'limiting':stock['limiting']})
             result={'mode':'demo','availability':details,'summary':'Availability checked against the shared deterministic engine. No stock was changed.'}
+        elif employee['stage']=='general':
+            lines=rfq_lines(db,rfq['id'])
+            matched=sum(1 for l in lines if l['product_id'])
+            pending=sum(1 for l in lines if l.get('review')!='approved')
+            briefing={'Status':rfq['status'].replace('_',' '),'Items':len(lines),'Matched':matched,'Awaiting review':pending,'Delivery':rfq.get('delivery_date') or 'Not specified'}
+            result={'mode':'demo','briefing':briefing,'summary':f"{rfq['number']} for {rfq['customer']}: {len(lines)} items, {matched} matched to the catalogue, {pending} still awaiting review. Nothing was changed."}
         else:
             if rfq['status'] in ('sent','won','lost','cancelled'):raise HTTPException(409,'Choose an open RFQ for preparation.')
             job=queue_job(db,user['tenant_id'],rfq['id'])

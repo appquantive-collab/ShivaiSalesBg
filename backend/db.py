@@ -93,3 +93,9 @@ def initialize():
         CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'Audit events are append only'); END;
         CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'Audit events are append only'); END;
         ''')
+        # Columns added after the first release. SQLite has no ADD COLUMN IF NOT EXISTS.
+        existing = {c['name'] for c in db.execute('PRAGMA table_info(demo_employees)').fetchall()}
+        if 'custom' not in existing:
+            db.execute('ALTER TABLE demo_employees ADD COLUMN custom INTEGER NOT NULL DEFAULT 0')
+        if 'created_at' not in existing:
+            db.execute('ALTER TABLE demo_employees ADD COLUMN created_at TEXT')
